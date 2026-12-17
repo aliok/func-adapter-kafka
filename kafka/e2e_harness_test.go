@@ -271,6 +271,19 @@ func (h *harness) produce(values ...string) {
 	}
 }
 
+// produceWithHeaders sends one record with the given value and headers to the
+// harness topic.
+func (h *harness) produceWithHeaders(value string, headers map[string]string) {
+	h.t.Helper()
+	msg := &sarama.ProducerMessage{Topic: h.topic, Value: sarama.StringEncoder(value)}
+	for k, v := range headers {
+		msg.Headers = append(msg.Headers, sarama.RecordHeader{Key: []byte(k), Value: []byte(v)})
+	}
+	if _, _, err := h.producer.SendMessage(msg); err != nil {
+		h.t.Fatalf("producing %q: %v", value, err)
+	}
+}
+
 // committedOffset returns the group's committed offset for partition 0 (the next
 // offset to be consumed), or -1 if the group has committed nothing yet.
 func (h *harness) committedOffset() int64 {

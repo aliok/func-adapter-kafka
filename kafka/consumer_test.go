@@ -17,10 +17,12 @@ limitations under the License.
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,6 +31,8 @@ import (
 
 	"github.com/IBM/sarama"
 	"github.com/cloudevents/sdk-go/v2/event"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 func TestKafkaMessageToEvent(t *testing.T) {
@@ -207,6 +211,213 @@ func TestKafkaMessageToEvent_CEPassThrough(t *testing.T) {
 	if v, ok := e.Extensions()["customext"]; !ok || v != "custom-value" {
 		t.Errorf("customext = %v", v)
 	}
+	// A pass-through event gets no kafka* extensions.
+	for _, ext := range []string{"kafkatopic", "kafkapartition", "kafkaoffset", "kafkakey"} {
+		if _, ok := e.Extensions()[ext]; ok {
+			t.Errorf("extension %s set on a binary pass-through", ext)
+		}
+	}
+}
+
+// TestKafkaMessageToEvent_CEPassThrough_InvalidExtensionNameDropped verifies
+// that a ce_ header whose name is not a valid CloudEvents attribute name is
+// dropped, and the rest of the event is still passed through.
+func TestKafkaMessageToEvent_CEPassThrough_InvalidExtensionNameDropped(t *testing.T) {
+	var buf bytes.Buffer
+	restore := log.Logger
+	log.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	defer func() { log.Logger = restore }()
+
+	msg := Message{
+		Value: []byte("data"),
+		Topic: "events",
+		Headers: []Header{
+			{Key: "ce_specversion", Value: []byte("1.0")},
+			{Key: "ce_id", Value: []byte("evt-1")},
+			{Key: "ce_source", Value: []byte("/s")},
+			{Key: "ce_type", Value: []byte("t")},
+			{Key: "ce_trace_id", Value: []byte("a")},
+			{Key: "ce_my-ext", Value: []byte("b")},
+			{Key: "ce_", Value: []byte("c")},
+			{Key: "ce_goodext", Value: []byte("d")},
+		},
+		Partition: 3,
+		Offset:    9,
+	}
+
+	e := kafkaMessageToEvent(msg, "b:9092")
+
+	if e.ID() != "evt-1" {
+		t.Fatalf("id = %q, want evt-1 (passed through)", e.ID())
+	}
+	if want := map[string]interface{}{"goodext": "d"}; !reflect.DeepEqual(e.Extensions(), want) {
+		t.Errorf("extensions = %v, want %v", e.Extensions(), want)
+	}
+	// Each dropped header is logged, so a producer can see why it is missing.
+	out := buf.String()
+	for _, want := range []string{`"header":"ce_trace_id"`, `"header":"ce_my-ext"`, `"header":"ce_"`, `"offset":9`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log missing %s: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "goodext") {
+		t.Errorf("valid header logged as dropped: %s", out)
+	}
+}
+
+// TestKafkaMessageToEvent_FallbackLogged verifies that a record marked as a
+// CloudEvent that is wrapped anyway is logged at debug level, with its
+// coordinates and the reason, and that a plain record is wrapped without a log
+// line.
+func TestKafkaMessageToEvent_FallbackLogged(t *testing.T) {
+	var buf bytes.Buffer
+	restore := log.Logger
+	log.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	defer func() { log.Logger = restore }()
+
+	cases := map[string]struct {
+		headers []Header
+		wantLog bool
+	}{
+		"plain record":           {[]Header{{Key: "content-type", Value: []byte("application/json")}}, false},
+		"malformed structured":   {[]Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}}, true},
+		"unknown format":         {[]Header{{Key: "content-type", Value: []byte("application/cloudevents+avro")}}, true},
+		"binary without ce_type": {[]Header{{Key: "ce_specversion", Value: []byte("1.0")}, {Key: "ce_id", Value: []byte("x")}, {Key: "ce_source", Value: []byte("/s")}}, true},
+		"unknown ce_specversion": {[]Header{{Key: "ce_specversion", Value: []byte("2.0")}, {Key: "ce_id", Value: []byte("x")}, {Key: "ce_source", Value: []byte("/s")}, {Key: "ce_type", Value: []byte("t")}}, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			buf.Reset()
+			msg := Message{Value: []byte("not an event"), Topic: "events", Headers: tc.headers, Partition: 3, Offset: 9}
+
+			assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), "not an event")
+
+			out := buf.String()
+			if !tc.wantLog {
+				if out != "" {
+					t.Errorf("plain record logged: %s", out)
+				}
+				return
+			}
+			for _, want := range []string{`"level":"debug"`, `"topic":"events"`, `"partition":3`, `"offset":9`, `"error":`} {
+				if !strings.Contains(out, want) {
+					t.Errorf("log line missing %s: %s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_FallbackLogOmitsValue verifies that the debug line for
+// a structured value that does not parse does not quote the record value, which
+// can hold personal data; the JSON reader's own errors would.
+func TestKafkaMessageToEvent_FallbackLogOmitsValue(t *testing.T) {
+	var buf bytes.Buffer
+	restore := log.Logger
+	log.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	defer func() { log.Logger = restore }()
+
+	// An object as data under a non-JSON datacontenttype fails to parse, and the
+	// JSON reader's error quotes the bytes around it.
+	value := `{"specversion":"1.0","id":"1","source":"/s","type":"t","datacontenttype":"text/plain","data":{"ssn":"123-45-6789"}}`
+	msg := Message{
+		Value:     []byte(value),
+		Topic:     "events",
+		Headers:   []Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}},
+		Partition: 3,
+		Offset:    9,
+	}
+
+	assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), value)
+
+	out := buf.String()
+	if !strings.Contains(out, `"offset":9`) {
+		t.Fatalf("no fallback log line: %q", out)
+	}
+	if strings.Contains(out, "123-45-6789") {
+		t.Errorf("log line quotes the record value: %s", out)
+	}
+}
+
+// TestKafkaMessageToEvent_InvalidCEHeaderIgnoredOutsideBinaryMode verifies
+// that a ce_ header with an invalid name on a structured or a plain record,
+// whose ce_ headers are not read, is not reported as dropped.
+func TestKafkaMessageToEvent_InvalidCEHeaderIgnoredOutsideBinaryMode(t *testing.T) {
+	var buf bytes.Buffer
+	restore := log.Logger
+	log.Logger = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	defer func() { log.Logger = restore }()
+
+	cases := map[string]struct {
+		headers []Header
+		value   string
+		wantID  string
+	}{
+		"structured": {
+			[]Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}, {Key: "ce_trace_id", Value: []byte("a")}},
+			structuredEnvelope, "evt-42",
+		},
+		"plain": {
+			[]Header{{Key: "ce_trace_id", Value: []byte("a")}},
+			"plain value", "partition:3/offset:9",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			buf.Reset()
+			msg := Message{Value: []byte(tc.value), Topic: "events", Headers: tc.headers, Partition: 3, Offset: 9}
+
+			e := kafkaMessageToEvent(msg, "b:9092")
+
+			if e.ID() != tc.wantID {
+				t.Errorf("id = %q, want %q", e.ID(), tc.wantID)
+			}
+			if strings.Contains(buf.String(), "dropping") {
+				t.Errorf("header reported as dropped: %s", buf.String())
+			}
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_SpecVersion03Wrapped verifies that CloudEvents 0.3
+// records are wrapped, in binary and structured mode, and that the outcome is the
+// same on every conversion. The binding reads 0.3 binary-mode headers in Go map
+// order with version-dependent rules, so headers such as ce_dataschema used to
+// make the result change between deliveries of the same record.
+func TestKafkaMessageToEvent_SpecVersion03Wrapped(t *testing.T) {
+	binary := func(extra ...Header) []Header {
+		return append([]Header{
+			{Key: "ce_specversion", Value: []byte("0.3")},
+			{Key: "ce_id", Value: []byte("evt-03")},
+			{Key: "ce_source", Value: []byte("/s")},
+			{Key: "ce_type", Value: []byte("t")},
+		}, extra...)
+	}
+	cases := map[string]struct {
+		headers []Header
+		value   string
+	}{
+		"binary":                          {binary(), "raw-data"},
+		"binary with ce_schemaurl":        {binary(Header{Key: "ce_schemaurl", Value: []byte("https://example.com/s")}), "raw-data"},
+		"binary with ce_dataschema":       {binary(Header{Key: "ce_dataschema", Value: []byte("https://example.com/s")}), "raw-data"},
+		"binary with datacontentencoding": {binary(Header{Key: "ce_datacontentencoding", Value: []byte("base64")}), "cmF3"},
+		"structured": {
+			[]Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}},
+			`{"specversion":"0.3","id":"evt-03","source":"/s","type":"t","data":"x"}`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			msg := Message{Value: []byte(tc.value), Topic: "events", Headers: tc.headers, Partition: 3, Offset: 9}
+			// Repeat: an order-dependent result shows up as a run that passes through.
+			for i := 0; i < 50; i++ {
+				assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), tc.value)
+				if t.Failed() {
+					t.Fatalf("failed on conversion %d", i+1)
+				}
+			}
+		})
+	}
 }
 
 func TestKafkaMessageToEvent_CEPassThrough_DefaultContentType(t *testing.T) {
@@ -264,10 +475,13 @@ func TestKafkaMessageToEvent_CEPassThrough_CEDataContentTypeOverridesContentType
 		},
 	}
 
-	e := kafkaMessageToEvent(msg, "b:9092")
-
-	if e.DataContentType() != "text/plain" {
-		t.Errorf("content type = %q, want text/plain (ce_datacontenttype should override content-type)", e.DataContentType())
+	// The binding maps both headers onto datacontenttype in Go map order, so a
+	// single conversion could pass by luck: repeat it.
+	for i := 0; i < 50; i++ {
+		e := kafkaMessageToEvent(msg, "b:9092")
+		if e.DataContentType() != "text/plain" {
+			t.Fatalf("conversion %d: content type = %q, want text/plain (ce_datacontenttype should override content-type)", i+1, e.DataContentType())
+		}
 	}
 }
 
@@ -378,6 +592,13 @@ func TestKafkaMessageToEvent_CEPassThrough_MalformedWrapped(t *testing.T) {
 			{Key: "ce_source", Value: []byte("/s")},
 			{Key: "ce_type", Value: []byte("t")},
 		},
+		"unparsable ce_time": {
+			{Key: "ce_specversion", Value: []byte("1.0")},
+			{Key: "ce_id", Value: []byte("x")},
+			{Key: "ce_source", Value: []byte("/s")},
+			{Key: "ce_type", Value: []byte("t")},
+			{Key: "ce_time", Value: []byte("yesterday")},
+		},
 	}
 
 	for name, headers := range cases {
@@ -472,6 +693,371 @@ func TestKafkaMessageToEvent_CEPassThrough_UnsafeHeaderWrapped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// structuredEnvelope is a valid structured-mode CloudEvent (JSON format) used as
+// a record value by the structured-mode tests.
+const structuredEnvelope = `{
+	"specversion": "1.0",
+	"id": "evt-42",
+	"source": "//producer/orders",
+	"type": "order.created",
+	"subject": "order-7",
+	"time": "2025-06-15T12:00:00Z",
+	"dataschema": "https://example.com/schema/order.json",
+	"datacontenttype": "application/json",
+	"customext": "custom-value",
+	"data":{"order":7}
+}`
+
+// assertWrapped verifies that e is the wrap path's event for a record on
+// partition 3, offset 9 whose value is wantData, and that it is deliverable.
+func assertWrapped(t *testing.T, e event.Event, wantData string) {
+	t.Helper()
+	if err := e.Validate(); err != nil {
+		t.Fatalf("wrapped event failed Validate(): %v", err)
+	}
+	// The wrap path is identifiable by its generated id/type.
+	if e.ID() != "partition:3/offset:9" {
+		t.Errorf("id = %q, want partition:3/offset:9 (wrapped, not passed through)", e.ID())
+	}
+	if e.Type() != "dev.knative.kafka.event" {
+		t.Errorf("type = %q, want dev.knative.kafka.event (wrapped)", e.Type())
+	}
+	if e.DataContentType() != "application/octet-stream" {
+		t.Errorf("datacontenttype = %q, want application/octet-stream (wrapped)", e.DataContentType())
+	}
+	if string(e.Data()) != wantData {
+		t.Errorf("data = %q, want the record value %q", e.Data(), wantData)
+	}
+	if !eventHeaderSafe(e) {
+		t.Errorf("wrapped event is not header-safe: %+v", e)
+	}
+}
+
+// TestKafkaMessageToEvent_StructuredPassThrough verifies that a structured-mode
+// record (content-type application/cloudevents+json, the value is the whole
+// event) is passed through as the event it carries, with the producer's
+// attributes, rather than wrapped with the envelope as data.
+func TestKafkaMessageToEvent_StructuredPassThrough(t *testing.T) {
+	msg := Message{
+		Key:   []byte("k"),
+		Value: []byte(structuredEnvelope),
+		Topic: "events",
+		Headers: []Header{
+			{Key: "content-type", Value: []byte("application/cloudevents+json")},
+		},
+		Partition: 3,
+		Offset:    9,
+	}
+
+	e := kafkaMessageToEvent(msg, "b:9092")
+
+	if err := e.Validate(); err != nil {
+		t.Fatalf("passed-through event failed Validate(): %v", err)
+	}
+	if e.SpecVersion() != "1.0" {
+		t.Errorf("specversion = %q", e.SpecVersion())
+	}
+	if e.ID() != "evt-42" {
+		t.Errorf("id = %q, want evt-42", e.ID())
+	}
+	if e.Source() != "//producer/orders" {
+		t.Errorf("source = %q, want //producer/orders", e.Source())
+	}
+	if e.Type() != "order.created" {
+		t.Errorf("type = %q, want order.created", e.Type())
+	}
+	if e.Subject() != "order-7" {
+		t.Errorf("subject = %q, want order-7", e.Subject())
+	}
+	if want := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC); !e.Time().Equal(want) {
+		t.Errorf("time = %v, want %v", e.Time(), want)
+	}
+	if e.DataSchema() != "https://example.com/schema/order.json" {
+		t.Errorf("dataschema = %q", e.DataSchema())
+	}
+	// The record's content-type names the event format; the event's own
+	// datacontenttype is what the function sees.
+	if e.DataContentType() != "application/json" {
+		t.Errorf("datacontenttype = %q, want application/json", e.DataContentType())
+	}
+	if string(e.Data()) != `{"order":7}` {
+		t.Errorf("data = %q, want the envelope's data", e.Data())
+	}
+	if v := e.Extensions()["customext"]; v != "custom-value" {
+		t.Errorf("customext = %v, want custom-value", v)
+	}
+	// Like binary pass-through, a structured pass-through gets no kafka*
+	// extensions and no wrap-path subject from the key.
+	for _, ext := range []string{"kafkatopic", "kafkapartition", "kafkaoffset", "kafkakey"} {
+		if _, ok := e.Extensions()[ext]; ok {
+			t.Errorf("extension %s set on a structured pass-through", ext)
+		}
+	}
+}
+
+// TestKafkaMessageToEvent_StructuredContentTypeVariants verifies that the
+// structured content type is recognised regardless of case, parameters and the
+// case of the header name.
+func TestKafkaMessageToEvent_StructuredContentTypeVariants(t *testing.T) {
+	cases := map[string]Header{
+		"upper case":         {Key: "content-type", Value: []byte("Application/CloudEvents+JSON")},
+		"charset parameter":  {Key: "content-type", Value: []byte("application/cloudevents+json; charset=utf-8")},
+		"header name case":   {Key: "Content-Type", Value: []byte("application/cloudevents+json")},
+		"surrounding spaces": {Key: "content-type", Value: []byte(" application/cloudevents+json ")},
+	}
+	for name, h := range cases {
+		t.Run(name, func(t *testing.T) {
+			msg := Message{Value: []byte(structuredEnvelope), Topic: "events", Headers: []Header{h}, Partition: 3, Offset: 9}
+
+			e := kafkaMessageToEvent(msg, "b:9092")
+
+			if e.ID() != "evt-42" || e.Source() != "//producer/orders" {
+				t.Errorf("got id=%q source=%q, want the envelope's evt-42 //producer/orders (passed through)", e.ID(), e.Source())
+			}
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_StructuredDataContentType verifies that the record's
+// content-type (the event format) never becomes the event's datacontenttype: the
+// envelope decides the data and its type through the format's data /
+// data_base64 handling.
+func TestKafkaMessageToEvent_StructuredDataContentType(t *testing.T) {
+	cases := map[string]struct {
+		value    string
+		wantDCT  string
+		wantData string
+	}{
+		// The JSON format says data without datacontenttype is JSON; say so, or
+		// the binary-mode request to the function has no Content-Type.
+		"no datacontenttype, object data": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t","data":{"a":1}}`,
+			wantDCT:  "application/json",
+			wantData: `{"a":1}`,
+		},
+		"no datacontenttype, string data": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t","data":"hello"}`,
+			wantDCT:  "application/json",
+			wantData: `"hello"`,
+		},
+		"no datacontenttype, data_base64": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t","data_base64":"AP8B"}`,
+			wantDCT:  "",
+			wantData: "\x00\xff\x01",
+		},
+		"no datacontenttype, no data": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t"}`,
+			wantDCT:  "",
+			wantData: "",
+		},
+		"text data": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t","datacontenttype":"text/plain","data":"hello"}`,
+			wantDCT:  "text/plain",
+			wantData: "hello",
+		},
+		"data_base64": {
+			value:    `{"specversion":"1.0","id":"1","source":"/s","type":"t","datacontenttype":"application/octet-stream","data_base64":"AP8B"}`,
+			wantDCT:  "application/octet-stream",
+			wantData: "\x00\xff\x01",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			msg := Message{
+				Value:     []byte(tc.value),
+				Topic:     "events",
+				Headers:   []Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}},
+				Partition: 3,
+				Offset:    9,
+			}
+
+			e := kafkaMessageToEvent(msg, "b:9092")
+
+			if e.ID() != "1" {
+				t.Fatalf("id = %q, want 1 (passed through)", e.ID())
+			}
+			if e.DataContentType() != tc.wantDCT {
+				t.Errorf("datacontenttype = %q, want %q", e.DataContentType(), tc.wantDCT)
+			}
+			if string(e.Data()) != tc.wantData {
+				t.Errorf("data = %q, want %q", e.Data(), tc.wantData)
+			}
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_StructuredMalformedWrapped verifies that a record whose
+// content type says structured mode but whose value is not a valid, header-safe
+// CloudEvent is wrapped, the same fallback binary mode uses. A batch stays
+// wrapped too: several events in one record do not fit one invocation and one
+// offset commit per record.
+func TestKafkaMessageToEvent_StructuredMalformedWrapped(t *testing.T) {
+	const ceJSON = "application/cloudevents+json"
+	cases := map[string]struct {
+		contentType string
+		value       string
+	}{
+		"invalid JSON": {ceJSON, `{"specversion":"1.0","id":`},
+		"not an event": {ceJSON, `plain text`},
+		"missing id":   {ceJSON, `{"specversion":"1.0","source":"/s","type":"t"}`},
+		"empty id":     {ceJSON, `{"specversion":"1.0","id":"","source":"/s","type":"t"}`},
+		"unsupported specversion": {ceJSON,
+			`{"specversion":"0.1","id":"1","source":"/s","type":"t"}`},
+		"CR in subject": {ceJSON,
+			`{"specversion":"1.0","id":"1","source":"/s","type":"t","subject":"a\rb"}`},
+		"LF in id": {ceJSON,
+			`{"specversion":"1.0","id":"a\nb","source":"/s","type":"t"}`},
+		"LF in extension": {ceJSON,
+			`{"specversion":"1.0","id":"1","source":"/s","type":"t","myext":"bad\nvalue"}`},
+		"NUL in type": {ceJSON,
+			`{"specversion":"1.0","id":"1","source":"/s","type":"a\u0000b"}`},
+		"invalid extension name": {ceJSON,
+			`{"specversion":"1.0","id":"1","source":"/s","type":"t","Bad-Name":"x"}`},
+		"object extension value": {ceJSON,
+			`{"specversion":"1.0","id":"1","source":"/s","type":"t","myext":{"x":1}}`},
+		"batch": {"application/cloudevents-batch+json",
+			`[{"specversion":"1.0","id":"1","source":"/s","type":"t"}]`},
+		"unknown format": {"application/cloudevents+avro",
+			`{"specversion":"1.0","id":"1","source":"/s","type":"t"}`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			msg := Message{
+				Value:     []byte(tc.value),
+				Topic:     "events",
+				Headers:   []Header{{Key: "content-type", Value: []byte(tc.contentType)}},
+				Partition: 3,
+				Offset:    9,
+			}
+
+			assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), tc.value)
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_StructuredWinsOverCEHeaders verifies that structured
+// mode is checked before binary mode, as the Kafka protocol binding says: when
+// the content type says structured, the ce_* headers are ignored, both when the
+// envelope is passed through and when it falls back to wrapping.
+func TestKafkaMessageToEvent_StructuredWinsOverCEHeaders(t *testing.T) {
+	ceHeaders := []Header{
+		{Key: "ce_specversion", Value: []byte("1.0")},
+		{Key: "ce_id", Value: []byte("from-header")},
+		{Key: "ce_source", Value: []byte("/header")},
+		{Key: "ce_type", Value: []byte("header.type")},
+		{Key: "ce_headerext", Value: []byte("x")},
+		{Key: "content-type", Value: []byte("application/cloudevents+json")},
+	}
+
+	t.Run("valid envelope", func(t *testing.T) {
+		msg := Message{Value: []byte(structuredEnvelope), Topic: "events", Headers: ceHeaders, Partition: 3, Offset: 9}
+
+		e := kafkaMessageToEvent(msg, "b:9092")
+
+		if e.ID() != "evt-42" || e.Source() != "//producer/orders" || e.Type() != "order.created" {
+			t.Errorf("got id=%q source=%q type=%q, want the envelope's attributes", e.ID(), e.Source(), e.Type())
+		}
+		if _, ok := e.Extensions()["headerext"]; ok {
+			t.Error("ce_headerext copied onto a structured pass-through")
+		}
+	})
+
+	t.Run("malformed envelope", func(t *testing.T) {
+		// The ce_* headers alone would form a valid binary-mode event, but the
+		// record is structured, so a bad envelope is wrapped, not read as binary.
+		value := `{"specversion":"1.0","source":"/s","type":"t"}`
+		msg := Message{Value: []byte(value), Topic: "events", Headers: ceHeaders, Partition: 3, Offset: 9}
+
+		assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), value)
+	})
+}
+
+// TestKafkaMessageToEvent_CEFormatDataContentTypeWrapped verifies that an event
+// whose datacontenttype names a CloudEvents format is wrapped. The function gets
+// the event in binary HTTP mode with that datacontenttype as Content-Type, and
+// function SDKs would read such a request as structured mode: the JavaScript SDK
+// for any application/cloudevents prefix, the Go SDK for formats it knows.
+func TestKafkaMessageToEvent_CEFormatDataContentTypeWrapped(t *testing.T) {
+	ceHeaders := func(extra ...Header) []Header {
+		return append([]Header{
+			{Key: "ce_specversion", Value: []byte("1.0")},
+			{Key: "ce_id", Value: []byte("evt-1")},
+			{Key: "ce_source", Value: []byte("/s")},
+			{Key: "ce_type", Value: []byte("t")},
+		}, extra...)
+	}
+	cases := map[string]struct {
+		headers []Header
+		value   string
+	}{
+		"binary ce_datacontenttype application/cloudevents+json": {
+			ceHeaders(Header{Key: "ce_datacontenttype", Value: []byte("application/cloudevents+json")}),
+			`{"specversion":"1.0","id":"inner","source":"/i","type":"i"}`,
+		},
+		"binary ce_datacontenttype batch": {
+			ceHeaders(Header{Key: "ce_datacontenttype", Value: []byte("application/cloudevents-batch+json")}),
+			`[]`,
+		},
+		"structured envelope whose data is an event": {
+			[]Header{{Key: "content-type", Value: []byte("application/cloudevents+json")}},
+			`{"specversion":"1.0","id":"outer","source":"/o","type":"o",` +
+				`"datacontenttype":"Application/CloudEvents+JSON; charset=utf-8",` +
+				// base64 of {"specversion":"1.0","id":"inner","source":"/i","type":"i"}
+				`"data_base64":"eyJzcGVjdmVyc2lvbiI6IjEuMCIsImlkIjoiaW5uZXIiLCJzb3VyY2UiOiIvaSIsInR5cGUiOiJpIn0="}`,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			msg := Message{Value: []byte(tc.value), Topic: "events", Headers: tc.headers, Partition: 3, Offset: 9}
+
+			assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), tc.value)
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_UnknownStructuredFormatWithCEHeadersWrapped verifies
+// that a record whose content-type is a CloudEvents format the runtime cannot
+// read is wrapped even when it has ce_* headers. The binding would read it in
+// binary mode and take the encoded event for the data.
+func TestKafkaMessageToEvent_UnknownStructuredFormatWithCEHeadersWrapped(t *testing.T) {
+	base := []Header{
+		{Key: "content-type", Value: []byte("application/cloudevents+avro")},
+		{Key: "ce_specversion", Value: []byte("1.0")},
+		{Key: "ce_id", Value: []byte("evt-1")},
+		{Key: "ce_source", Value: []byte("/s")},
+		{Key: "ce_type", Value: []byte("t")},
+	}
+	cases := map[string][]Header{
+		"ce_* headers": base,
+		// ce_datacontenttype makes the runtime drop content-type before the
+		// binding sees it, so the event would carry the Avro bytes as JSON.
+		"ce_* headers and ce_datacontenttype": append(append([]Header{}, base...),
+			Header{Key: "ce_datacontenttype", Value: []byte("application/json")}),
+	}
+	for name, headers := range cases {
+		t.Run(name, func(t *testing.T) {
+			value := "\x02\x00\xff"
+			msg := Message{Value: []byte(value), Topic: "events", Headers: headers, Partition: 3, Offset: 9}
+
+			assertWrapped(t, kafkaMessageToEvent(msg, "b:9092"), value)
+		})
+	}
+}
+
+// TestKafkaMessageToEvent_NonCEContentTypeNotParsed verifies that a record whose
+// content-type is not a CloudEvents format is never parsed as an envelope, even
+// when its value looks like one: without ce_* headers it is wrapped.
+func TestKafkaMessageToEvent_NonCEContentTypeNotParsed(t *testing.T) {
+	plain := Message{
+		Value:     []byte(structuredEnvelope),
+		Topic:     "events",
+		Headers:   []Header{{Key: "content-type", Value: []byte("application/json")}},
+		Partition: 3,
+		Offset:    9,
+	}
+	assertWrapped(t, kafkaMessageToEvent(plain, "b:9092"), structuredEnvelope)
 }
 
 // stubAdapter is a no-op KafkaAdapter used in consume tests.

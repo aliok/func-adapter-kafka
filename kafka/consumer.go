@@ -19,6 +19,7 @@ package kafka
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,6 +30,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/IBM/sarama"
+	"github.com/cloudevents/sdk-go/protocol/kafka_sarama/v2"
+	"github.com/cloudevents/sdk-go/v2/binding"
+	"github.com/cloudevents/sdk-go/v2/binding/format"
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/rs/zerolog/log"
 )
@@ -301,11 +305,13 @@ func (h *consumerGroupHandler) deliver(ctx context.Context, msg *sarama.Consumer
 }
 
 // kafkaMessageToEvent converts a Kafka message to a CloudEvent.
-// If the message already contains CloudEvent headers (ce_ prefix per the
-// CloudEvents Kafka Protocol Binding), it is parsed as an existing CloudEvent
-// rather than re-wrapped.
+// If the message already is a CloudEvent per the CloudEvents Kafka Protocol
+// Binding, in structured or binary mode, it is passed through as that CloudEvent
+// rather than re-wrapped (see parseCloudEvent). Otherwise, including when the
+// message claims to be a CloudEvent but is not a valid, header-safe one, it is
+// wrapped.
 func kafkaMessageToEvent(msg Message, brokers string) event.Event {
-	if e, ok := parseCEFromHeaders(msg); ok {
+	if e, ok := parseCloudEvent(msg); ok {
 		return e
 	}
 
@@ -369,7 +375,7 @@ func keyHeaderSafe(key []byte) bool {
 
 // eventHeaderSafe reports whether every string attribute of e that the binary
 // HTTP encoder writes out as a header can be carried safely. A pass-through
-// CloudEvent copies ce_* header values straight into attributes, and those
+// CloudEvent copies producer-supplied values straight into attributes, and those
 // values can contain bytes (CR, LF, NUL) that pass CloudEvents validation but
 // are rejected by net/http on every binary-mode encode -- wedging the partition
 // under at-least-once redelivery. Checking the values here lets the caller fall
@@ -393,89 +399,182 @@ func eventHeaderSafe(e event.Event) bool {
 	return true
 }
 
-// parseCEFromHeaders checks if the Kafka message is already a CloudEvent
-// (binary content mode with ce_ prefixed headers) and parses it.
-func parseCEFromHeaders(msg Message) (event.Event, bool) {
-	headers := make(map[string]string)
+// parseCloudEvent reads the Kafka message as a CloudEvent with the CloudEvents
+// Kafka protocol binding of sdk-go (kafka_sarama), which follows the spec:
+//
+//   - Structured mode: the content-type header starts with
+//     "application/cloudevents" and names a format the SDK can read (JSON); the
+//     record value is the whole event. The ce_* headers are then ignored, and the
+//     content-type names the event format, so it does not become the event's
+//     datacontenttype.
+//   - Binary mode: otherwise, a ce_specversion header with a known version; the
+//     attributes come from the ce_* headers and the value is the data.
+//
+// It returns false, so the caller wraps the record, when the message is neither,
+// when it does not parse (for example invalid JSON, an unparsable ce_time, or a
+// batch, application/cloudevents-batch+json, whose several events do not fit
+// one function invocation and one offset commit per record), and when the
+// event is not one the function can safely receive (see deliverable).
+//
+// The message is built with kafka_sarama.NewMessage rather than
+// NewMessageFromConsumerMessage, which would add kafkatopic, kafkapartition and
+// kafkaoffset extensions in binary mode (overwriting any the producer set) and
+// none in structured mode.
+func parseCloudEvent(msg Message) (event.Event, bool) {
+	// Header names are matched case-insensitively; when a header appears more
+	// than once, the last one wins.
+	headers := make(map[string][]byte, len(msg.Headers))
 	for _, h := range msg.Headers {
-		headers[strings.ToLower(h.Key)] = string(h.Value)
+		headers[strings.ToLower(h.Key)] = h.Value
+	}
+	contentType := string(headers[contentTypeHeader])
+	ceContentType := format.IsFormat(strings.ToLower(strings.TrimSpace(contentType)))
+	specVersion, hasSpecVersion := headers["ce_specversion"]
+
+	// Only a binary-mode record has its ce_ headers read; in a structured or a
+	// plain record they are ignored, so there is nothing to drop.
+	if hasSpecVersion && !ceContentType {
+		dropInvalidCEHeaders(msg, headers)
+	}
+	// In binary mode the binding maps both content-type and ce_datacontenttype
+	// onto datacontenttype, in Go map order, so with both present the result
+	// would change from one delivery of the record to the next. Let
+	// ce_datacontenttype win. Structured mode reads the content type from the
+	// argument, not from the map, so this does not affect it.
+	if _, ok := headers["ce_datacontenttype"]; ok {
+		delete(headers, contentTypeHeader)
 	}
 
-	// ce_specversion is the signal that the record is meant to be a CloudEvent at
-	// all; without it, treat the payload as a plain Kafka record and wrap it.
-	if _, ok := headers["ce_specversion"]; !ok {
+	m := kafka_sarama.NewMessage(msg.Value, contentType, headers)
+	encoding := m.ReadEncoding()
+
+	var e *event.Event
+	var err error
+	switch {
+	case ceContentType && encoding != binding.EncodingStructured:
+		// The content-type says the value is a whole event, in a format the SDK
+		// cannot read (e.g. application/cloudevents+avro). With ce_specversion the
+		// binding would read the record in binary mode, taking that encoded event
+		// for the data, so do not let it: wrap.
+		err = fmt.Errorf("content-type %q is a CloudEvents format the runtime cannot read", contentType)
+	case encoding == binding.EncodingUnknown && hasSpecVersion:
+		err = fmt.Errorf("ce_specversion %q is not a CloudEvents version the runtime reads", specVersion)
+	case encoding == binding.EncodingUnknown:
+		// Neither structured nor binary mode, and no claim to be a CloudEvent: a
+		// plain record. Wrapping it is the normal case and is not logged.
 		return event.Event{}, false
-	}
-
-	e := event.New()
-	e.SetSpecVersion(headers["ce_specversion"])
-	if v, ok := headers["ce_id"]; ok {
-		e.SetID(v)
-	}
-	if v, ok := headers["ce_source"]; ok {
-		e.SetSource(v)
-	}
-	if v, ok := headers["ce_type"]; ok {
-		e.SetType(v)
-	}
-	if v, ok := headers["ce_subject"]; ok {
-		e.SetSubject(v)
-	}
-	if v, ok := headers["ce_time"]; ok {
-		t, err := time.Parse(time.RFC3339Nano, v)
+	default:
+		e, err = binding.ToEvent(context.Background(), m)
+		if err != nil && encoding == binding.EncodingStructured {
+			// The JSON reader's errors quote part of the record value, which can
+			// hold personal data. Log a fixed reason instead. Other errors (from
+			// binary mode, and from deliverable) can quote attribute values, such
+			// as an unparsable ce_time; those are event metadata, not the data,
+			// and are kept so the log says what was wrong.
+			err = fmt.Errorf("the record value is not a single valid event in format %q", contentType)
+		}
+		if err == nil && encoding == binding.EncodingStructured {
+			defaultJSONDataContentType(e)
+		}
 		if err == nil {
-			e.SetTime(t)
+			err = deliverable(e)
 		}
 	}
-	if v, ok := headers["ce_dataschema"]; ok {
-		e.SetDataSchema(v)
-	}
-
-	// Only set a data content type when the record actually carries one. Inventing
-	// a default (e.g. "application/json") would stamp a datacontenttype onto a
-	// pass-through event that legitimately has none, misrepresenting the payload.
-	// With no content type, SetData leaves the attribute absent.
-	contentType := ""
-	if v, ok := headers["content-type"]; ok {
-		contentType = v
-	}
-	if v, ok := headers["ce_datacontenttype"]; ok {
-		contentType = v
-	}
-	_ = e.SetData(contentType, msg.Value)
-
-	// Set non-standard ce_ headers as extensions
-	for k, v := range headers {
-		if strings.HasPrefix(k, "ce_") {
-			attr := strings.TrimPrefix(k, "ce_")
-			switch attr {
-			case "specversion", "id", "source", "type", "subject", "time", "datacontenttype", "dataschema":
-				continue
-			default:
-				e.SetExtension(attr, v)
-			}
-		}
-	}
-
-	// Header presence alone does not guarantee a deliverable CloudEvent: an empty
-	// ce_id, an unsupported ce_specversion, an invalid datacontenttype, etc. are
-	// retained as field errors that fail outbound validation on every encode and
-	// wedge the partition. Validate the completed event and fall back to wrapping
-	// (return false) when it is malformed, so a bad "CloudEvent" record is still
-	// delivered as a plain wrapped event rather than looping forever.
-	if err := e.Validate(); err != nil {
+	if err != nil {
+		log.Debug().Err(err).
+			Str("topic", msg.Topic).
+			Int32("partition", msg.Partition).
+			Int64("offset", msg.Offset).
+			Msg("record is marked as a CloudEvent but is not one the function can receive; delivering it wrapped as dev.knative.kafka.event")
 		return event.Event{}, false
+	}
+	return *e, true
+}
+
+// dropInvalidCEHeaders removes from headers, the lower-cased headers of a
+// binary-mode record, each ce_ header whose name is not a valid CloudEvents
+// attribute name (e.g. ce_trace_id), and logs it. The binding would reject the
+// whole record for one such header, and the record would be wrapped: dropping
+// just that header keeps one stray header from hiding the producer's event.
+//
+// A structured envelope with an invalid attribute name is wrapped instead: the
+// name is inside the JSON, and dropping it would mean parsing the envelope
+// ourselves rather than with the SDK's format.
+func dropInvalidCEHeaders(msg Message, headers map[string][]byte) {
+	for k := range headers {
+		if name, ok := strings.CutPrefix(k, "ce_"); ok && !event.IsExtensionNameValid(name) {
+			log.Debug().
+				Str("header", k).
+				Str("topic", msg.Topic).
+				Int32("partition", msg.Partition).
+				Int64("offset", msg.Offset).
+				Msg("dropping a ce_ header whose name is not a valid CloudEvents attribute name")
+			delete(headers, k)
+		}
+	}
+}
+
+// defaultJSONDataContentType sets datacontenttype to application/json on an
+// event read from a structured JSON envelope that has data in "data" (not
+// "data_base64") but no datacontenttype. The JSON event format says to process
+// such data as if datacontenttype were application/json, but once the event is
+// sent in binary HTTP mode that is lost: the request has no Content-Type, and
+// function runtimes then treat the body as opaque bytes (the JavaScript SDK
+// gives a Buffer) or fail to read it (Quarkus Funqy with a typed input, on every
+// retry).
+func defaultJSONDataContentType(e *event.Event) {
+	if e.DataContentType() == "" && len(e.Data()) > 0 && !e.DataBase64 {
+		e.SetDataContentType(event.ApplicationJSON)
+	}
+}
+
+// deliverable returns an error when e, parsed from a record, is not a CloudEvent
+// the runtime can pass through to the function. The HTTP adapter sends events to
+// the function in binary mode, so the event's attributes become HTTP headers and
+// its datacontenttype becomes the Content-Type.
+func deliverable(e *event.Event) error {
+	// Only CloudEvents 1.0 is passed through. For 0.3 the binding's result is not
+	// deterministic: it starts from a 1.0 context and switches to 0.3 when its
+	// loop over the header map reaches ce_specversion, so headers seen before
+	// that (e.g. ce_dataschema) are handled by the wrong version's rules, and a
+	// redelivered record could come out as a different event. Rejecting every
+	// 0.3 event, whether the binding failed or not, makes the outcome the same
+	// every time. 0.3 was superseded by 1.0 in 2019.
+	if e.SpecVersion() != event.CloudEventsVersionV1 {
+		return fmt.Errorf("CloudEvents spec version %q is not supported; only %s is", e.SpecVersion(), event.CloudEventsVersionV1)
+	}
+
+	// Parsing does not guarantee a valid CloudEvent: an empty or missing id, for
+	// example, is retained and fails outbound validation on every encode, which
+	// would wedge the partition.
+	if err := e.Validate(); err != nil {
+		return err
 	}
 
 	// Validation passes non-empty strings but does not reject control characters
-	// (CR, LF, NUL) embedded in attribute values copied from the ce_* headers.
-	// The binary HTTP encoder does reject them, on every encode, so such a record
-	// would wedge the partition forever. Fall back to wrapping (return false) so
-	// it is still delivered as a plain wrapped event -- the same fail-closed
-	// behavior the wrap path already applies to an unsafe Kafka key.
-	if !eventHeaderSafe(e) {
-		return event.Event{}, false
+	// (CR, LF, NUL) in attribute values. The binary HTTP encoder rejects them on
+	// every encode, which would wedge the partition -- the same fail-closed rule
+	// the wrap path applies to an unsafe Kafka key.
+	if !eventHeaderSafe(*e) {
+		return errors.New("an attribute value is not safe to send as an HTTP header")
 	}
 
-	return e, true
+	// A datacontenttype that names a CloudEvents format (application/cloudevents,
+	// +json, +avro, -batch+json, ...) becomes the Content-Type of the binary-mode
+	// request, and function SDKs decide the mode from that header before the
+	// ce-* headers: the JavaScript SDK reads any such request as structured mode
+	// (or batch), the Go SDK any whose format it knows. The function would then
+	// parse the data as the event -- failing on every retry for a format it
+	// cannot read, or silently taking an inner event for the one delivered. This
+	// happens with a data payload that is itself a CloudEvent, and with a record
+	// in a structured format the runtime cannot read (e.g.
+	// application/cloudevents+avro) that also has ce_* headers, which the binding
+	// reads in binary mode with the record's content-type as datacontenttype.
+	if format.IsFormat(strings.ToLower(strings.TrimSpace(e.DataContentType()))) {
+		return fmt.Errorf("datacontenttype %q names a CloudEvents format; the function would read the request as structured mode", e.DataContentType())
+	}
+	return nil
 }
+
+// contentTypeHeader is the Kafka header that carries the content type.
+const contentTypeHeader = "content-type"
