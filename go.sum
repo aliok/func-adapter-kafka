@@ -1,5 +1,7 @@
 github.com/IBM/sarama v1.60.2 h1:T/HyMhOJMyH/BgkBLCiuTDH8EJAEf32eDbNldlKOWIg=
 github.com/IBM/sarama v1.60.2/go.mod h1:fZRPG+DZm8DM9WpmslgMiVErD46mmYAYBiFWC8XKkes=
+github.com/cloudevents/sdk-go/protocol/kafka_sarama/v2 v2.16.2 h1:Y6CQbQm1BKl4e94K3vDar+1deS+7rw0F+ZaiM4wMc9A=
+github.com/cloudevents/sdk-go/protocol/kafka_sarama/v2 v2.16.2/go.mod h1:NI/N1O/24UIEEZrGL5dUTYFfPsQaX3j0LcAAXSHDziM=
 github.com/cloudevents/sdk-go/v2 v2.16.2 h1:ZYDFrYke4FD+jM8TZTJJO6JhKHzOQl2oqpFK1D+NnQM=
 github.com/cloudevents/sdk-go/v2 v2.16.2/go.mod h1:laOcGImm4nVJEU+PHnUrKL56CKmRL65RlQF0kRmW/kg=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

@@ -771,3 +771,63 @@ func TestE2E_NewGroupStartsAtNewest(t *testing.T) {
 		t.Errorf("service returned error on stop: %v", err)
 	}
 }
+
+// TestE2E_StructuredModePassThrough: a structured-mode CloudEvent record
+// (content-type application/cloudevents+json, the value is the whole event)
+// reaches the function as the event it carries, with the producer's id and
+// source, in binary HTTP mode. A structured record whose envelope is invalid
+// (no id) is wrapped instead, so it is still delivered and its offset committed.
+func TestE2E_StructuredModePassThrough(t *testing.T) {
+	h := newHarness(t)
+	fs := newFuncServer(t, alwaysOK)
+
+	rs := h.startService(t, fs.url(), nil)
+	rs.waitReady(t, readyTimeout)
+
+	structured := map[string]string{"content-type": "application/cloudevents+json; charset=utf-8"}
+	h.produceWithHeaders(`{"specversion":"1.0","id":"evt-1","source":"//producer/orders",`+
+		`"type":"order.created","datacontenttype":"text/plain","myext":"v","data":"s0"}`, structured)
+	malformed := `{"specversion":"1.0","source":"//producer/orders","type":"order.created","data":"s1"}`
+	h.produceWithHeaders(malformed, structured)
+
+	waitFor(t, deliverTimeout, "both records delivered", func() bool {
+		return fs.totalRequests() >= 2
+	})
+
+	// The valid envelope: its data is the body, its attributes the Ce-* headers,
+	// and no kafka* extensions are added.
+	rec, ok := fs.firstDelivery("s0")
+	if !ok {
+		t.Fatal("no delivery recorded for the structured record's data s0")
+	}
+	checks := map[string]string{
+		"Ce-Specversion":    "1.0",
+		"Ce-Id":             "evt-1",
+		"Ce-Source":         "//producer/orders",
+		"Ce-Type":           "order.created",
+		"Ce-Myext":          "v",
+		"Content-Type":      "text/plain",
+		"Ce-Kafkatopic":     "",
+		"Ce-Kafkapartition": "",
+		"Ce-Kafkaoffset":    "",
+	}
+	for header, want := range checks {
+		if got := rec.header.Get(header); got != want {
+			t.Errorf("delivered %s = %q, want %q", header, got, want)
+		}
+	}
+
+	// The malformed envelope is wrapped: the whole record value is the body.
+	rec, ok = fs.firstDelivery(malformed)
+	if !ok {
+		t.Fatal("no delivery recorded for the malformed structured record (expected it wrapped)")
+	}
+	assertBinaryCloudEvent(t, h, rec, malformed, 1)
+
+	waitFor(t, commitTimeout, "offsets committed (zero lag)", func() bool {
+		return h.lag() == 0
+	})
+	if err := rs.stop(t); err != nil {
+		t.Errorf("service returned error on stop: %v", err)
+	}
+}
