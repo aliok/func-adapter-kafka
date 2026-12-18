@@ -795,7 +795,7 @@ func TestE2E_StructuredModePassThrough(t *testing.T) {
 	})
 
 	// The valid envelope: its data is the body, its attributes the Ce-* headers,
-	// and no kafka* extensions are added.
+	// and none of the wrap path's kafka* extensions are added.
 	rec, ok := fs.firstDelivery("s0")
 	if !ok {
 		t.Fatal("no delivery recorded for the structured record's data s0")
@@ -823,6 +823,83 @@ func TestE2E_StructuredModePassThrough(t *testing.T) {
 		t.Fatal("no delivery recorded for the malformed structured record (expected it wrapped)")
 	}
 	assertBinaryCloudEvent(t, h, rec, malformed, 1)
+
+	waitFor(t, commitTimeout, "offsets committed (zero lag)", func() bool {
+		return h.lag() == 0
+	})
+	if err := rs.stop(t); err != nil {
+		t.Errorf("service returned error on stop: %v", err)
+	}
+}
+
+// TestE2E_HeadersForwarded: a record's headers reach the function as
+// Ce-Kafkaheader<name> HTTP headers, on a wrapped plain record and on a
+// passed-through binary-mode CloudEvent (#42). On the CloudEvent the ce_* headers
+// stay the event's attributes and are not forwarded; a header whose value would
+// not arrive unchanged is skipped without affecting the delivery, and an empty
+// value arrives as an empty header.
+func TestE2E_HeadersForwarded(t *testing.T) {
+	h := newHarness(t)
+	fs := newFuncServer(t, alwaysOK)
+
+	rs := h.startService(t, fs.url(), nil)
+	rs.waitReady(t, readyTimeout)
+
+	h.produceWithHeaders("plain", map[string]string{
+		"idempotency-key": "order-42",
+		"content-type":    "application/json",
+		"bad":             "line\r\nbreak",
+		"flag":            "",
+	})
+	h.produceWithHeaders("binary", map[string]string{
+		"ce_specversion":  "1.0",
+		"ce_id":           "evt-1",
+		"ce_source":       "//producer/orders",
+		"ce_type":         "order.created",
+		"idempotency-key": "order-43",
+	})
+
+	waitFor(t, deliverTimeout, "both records delivered", func() bool {
+		return fs.totalRequests() >= 2
+	})
+
+	rec, ok := fs.firstDelivery("plain")
+	if !ok {
+		t.Fatal("no delivery recorded for the plain record")
+	}
+	assertBinaryCloudEvent(t, h, rec, "plain", 0)
+	for header, want := range map[string]string{
+		"Ce-Kafkaheaderidempotencykey": "order-42",
+		"Ce-Kafkaheadercontenttype":    "application/json",
+	} {
+		if got := rec.header.Get(header); got != want {
+			t.Errorf("plain record: delivered %s = %q, want %q", header, got, want)
+		}
+	}
+	if got := rec.header.Values("Ce-Kafkaheaderbad"); len(got) != 0 {
+		t.Errorf("plain record: delivered Ce-Kafkaheaderbad = %q, want it not sent", got)
+	}
+	if got := rec.header.Values("Ce-Kafkaheaderflag"); len(got) != 1 || got[0] != "" {
+		t.Errorf("plain record: delivered Ce-Kafkaheaderflag = %q, want one empty value", got)
+	}
+
+	rec, ok = fs.firstDelivery("binary")
+	if !ok {
+		t.Fatal("no delivery recorded for the binary-mode CloudEvent")
+	}
+	for header, want := range map[string]string{
+		"Ce-Id":                        "evt-1",
+		"Ce-Kafkaheaderidempotencykey": "order-43",
+	} {
+		if got := rec.header.Get(header); got != want {
+			t.Errorf("binary-mode CloudEvent: delivered %s = %q, want %q", header, got, want)
+		}
+	}
+	for _, header := range []string{"Ce-Kafkaheadercespecversion", "Ce-Kafkaheaderceid"} {
+		if got := rec.header.Values(header); len(got) != 0 {
+			t.Errorf("binary-mode CloudEvent: delivered %s = %q, want it not sent", header, got)
+		}
+	}
 
 	waitFor(t, commitTimeout, "offsets committed (zero lag)", func() bool {
 		return h.lag() == 0

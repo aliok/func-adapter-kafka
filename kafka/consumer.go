@@ -309,9 +309,11 @@ func (h *consumerGroupHandler) deliver(ctx context.Context, msg *sarama.Consumer
 // Binding, in structured or binary mode, it is passed through as that CloudEvent
 // rather than re-wrapped (see parseCloudEvent). Otherwise, including when the
 // message claims to be a CloudEvent but is not a valid, header-safe one, it is
-// wrapped.
+// wrapped. Either way, the record's headers are added as kafkaheader*
+// extensions (see forwardHeaders for which).
 func kafkaMessageToEvent(msg Message, brokers string) event.Event {
 	if e, ok := parseCloudEvent(msg); ok {
+		forwardHeaders(&e, msg, true)
 		return e
 	}
 
@@ -346,6 +348,7 @@ func kafkaMessageToEvent(msg Message, brokers string) event.Event {
 			e.SetSubject(string(msg.Key))
 		}
 	}
+	forwardHeaders(&e, msg, false)
 	return e
 }
 

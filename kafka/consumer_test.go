@@ -211,7 +211,7 @@ func TestKafkaMessageToEvent_CEPassThrough(t *testing.T) {
 	if v, ok := e.Extensions()["customext"]; !ok || v != "custom-value" {
 		t.Errorf("customext = %v", v)
 	}
-	// A pass-through event gets no kafka* extensions.
+	// A pass-through event gets none of the wrap path's kafka* extensions.
 	for _, ext := range []string{"kafkatopic", "kafkapartition", "kafkaoffset", "kafkakey"} {
 		if _, ok := e.Extensions()[ext]; ok {
 			t.Errorf("extension %s set on a binary pass-through", ext)
@@ -788,8 +788,8 @@ func TestKafkaMessageToEvent_StructuredPassThrough(t *testing.T) {
 	if v := e.Extensions()["customext"]; v != "custom-value" {
 		t.Errorf("customext = %v, want custom-value", v)
 	}
-	// Like binary pass-through, a structured pass-through gets no kafka*
-	// extensions and no wrap-path subject from the key.
+	// Like binary pass-through, a structured pass-through gets none of the wrap
+	// path's kafka* extensions and no wrap-path subject from the key.
 	for _, ext := range []string{"kafkatopic", "kafkapartition", "kafkaoffset", "kafkakey"} {
 		if _, ok := e.Extensions()[ext]; ok {
 			t.Errorf("extension %s set on a structured pass-through", ext)
