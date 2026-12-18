@@ -21,7 +21,6 @@ package kafka
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -77,8 +76,8 @@ func TestE2E_HappyPath(t *testing.T) {
 	if err := rs.stop(t); err != nil {
 		t.Errorf("service returned error on stop: %v", err)
 	}
-	// The clean shutdown must leave the consumer group: the deferred client.Close in
-	// the consumer runs (committing final offsets) and the member departs, rather than
+	// The clean shutdown must leave the consumer group: the deferred consumerGroup.Close
+	// in consume runs (committing final offsets) and the member departs, rather than
 	// lingering until its session times out. This is the only scenario that checks it.
 	h.assertGroupEmpty(t)
 }
@@ -587,7 +586,7 @@ func TestE2E_RestartDurability(t *testing.T) {
 // TestE2E_RebalanceDurability (scenario 9): while a record is failing
 // under unlimited retries, a second Service joins the same group and forces a
 // rebalance of the single partition -- exercising two paths reachable only through a
-// real group rebalance: the consume-loop re-entry (client.Consume returning and being
+// real group rebalance: the consume-loop re-entry (consumerGroup.Consume returning and being
 // called again) and the deliveryAborted path on partition revocation. Across the
 // rebalance the unacked record's offset must not advance; once the function accepts
 // it, it is delivered and committed.
@@ -732,10 +731,11 @@ func TestE2E_InvalidConfigFailsFast(t *testing.T) {
 
 // TestE2E_NewGroupStartsAtNewest (scenario 11, default start position): a brand-new group with no
 // committed offset starts at OffsetNewest (consumer.go), so a record produced before
-// the consumer resolves its start position is NOT delivered, while records produced
-// afterward are. This is the runtime's real first-deploy behavior, which the seeded
-// scenarios deliberately bypass -- switching the runtime to OffsetOldest (replaying a
-// topic's whole history on first deploy) would fail here. It uses an unseeded harness.
+// the runtime is assigned the partition is NOT delivered, while a record produced once
+// it reports ready is. This is the runtime's real first-deploy behavior, which the
+// seeded scenarios deliberately bypass -- switching the runtime to OffsetOldest
+// (replaying a topic's whole history on first deploy) would fail here. It uses an
+// unseeded harness.
 func TestE2E_NewGroupStartsAtNewest(t *testing.T) {
 	h := newHarnessUnseeded(t)
 	fs := newFuncServer(t, alwaysOK)
@@ -747,28 +747,74 @@ func TestE2E_NewGroupStartsAtNewest(t *testing.T) {
 	rs := h.startService(t, fs.url(), nil)
 	rs.waitReady(t, readyTimeout)
 
-	// Produce new records until one is delivered. Only a record produced after the
-	// consumer resolved its OffsetNewest start position is delivered; this pacing loop
-	// ends as soon as consumption is observed.
-	var delivered bool
-	for i := 0; i < 150 && !delivered; i++ {
-		h.produce(fmt.Sprintf("new-%d", i))
-		time.Sleep(100 * time.Millisecond)
-		delivered = fs.totalRequests() > 0
-	}
-	if !delivered {
-		t.Fatal("no record was delivered; the consumer never began consuming")
-	}
+	// The runtime fixes and commits its start offset before it reports ready (see
+	// commitStartOffsets), so a record produced now is at or after it and must be
+	// delivered.
+	h.produce("new")
+	waitFor(t, deliverTimeout, "record produced after the runtime was ready delivered", func() bool {
+		return fs.successes("new") >= 1
+	})
 
 	// Drain to zero lag, then assert the pre-start record was skipped.
-	waitFor(t, commitTimeout, "committed past the delivered records (zero lag)", func() bool {
+	waitFor(t, commitTimeout, "committed past the delivered record (zero lag)", func() bool {
 		return h.lag() == 0
 	})
 	if got := fs.attempts("old"); got != 0 {
-		t.Errorf("record produced before the consumer resolved its start position was delivered %d times; OffsetNewest must skip it", got)
+		t.Errorf("record produced before the runtime was assigned the partition was delivered %d times; OffsetNewest must skip it", got)
 	}
 	if err := rs.stop(t); err != nil {
 		t.Errorf("service returned error on stop: %v", err)
+	}
+}
+
+// TestE2E_NewGroupCommitsStartOffset (scenario 12): a brand-new group gets its
+// start offset committed when it is assigned the partition, before any record is
+// delivered. Without that commit the partition stays at -1 until the first
+// delivery, which has two effects this scenario covers: KEDA's Kafka scaler counts
+// lag 1 for it, so a scale-to-zero function never scales to zero; and a record
+// produced while the runtime is down before its first delivery is skipped, because
+// the next start resolves OffsetNewest again. It uses an unseeded harness.
+func TestE2E_NewGroupCommitsStartOffset(t *testing.T) {
+	h := newHarnessUnseeded(t)
+	fs := newFuncServer(t, alwaysOK)
+
+	// Records produced before the group exists come before its start offset.
+	h.produce("old-1", "old-2")
+
+	rs := h.startService(t, fs.url(), nil)
+	rs.waitReady(t, readyTimeout)
+	// The start offset is the partition's end when the group started (2), committed
+	// with nothing delivered. The runtime commits it before it reports ready; the
+	// wait only absorbs a commit that sarama retries on its next auto-commit tick.
+	waitFor(t, commitTimeout, "start offset committed without any delivery", func() bool {
+		return h.committedOffset() == 2
+	})
+	if got := fs.totalRequests(); got != 0 {
+		t.Errorf("%d deliveries before any record was produced after the start; want 0", got)
+	}
+	if err := rs.stop(t); err != nil {
+		t.Errorf("service returned error on first stop: %v", err)
+	}
+
+	// Produce while no consumer runs, before anything was delivered. The next start
+	// resumes at the committed start offset and delivers it.
+	h.produce("while-down")
+
+	rs2 := h.startService(t, fs.url(), nil)
+	rs2.waitReady(t, readyTimeout)
+	waitFor(t, deliverTimeout, "record produced while the runtime was down delivered", func() bool {
+		return fs.successes("while-down") >= 1
+	})
+	waitFor(t, commitTimeout, "committed past the delivered record (zero lag)", func() bool {
+		return h.lag() == 0
+	})
+	if err := rs2.stop(t); err != nil {
+		t.Errorf("service returned error on second stop: %v", err)
+	}
+	for _, v := range []string{"old-1", "old-2"} {
+		if got := fs.attempts(v); got != 0 {
+			t.Errorf("record %q, produced before the group existed, was delivered %d times; want 0", v, got)
+		}
 	}
 }
 

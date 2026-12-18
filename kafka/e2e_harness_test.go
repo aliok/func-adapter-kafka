@@ -201,12 +201,12 @@ func newHarnessUnseeded(t *testing.T) *harness {
 }
 
 // seedStartOffset commits a starting offset of 0 for the harness group on partition
-// 0 before any consumer joins. The runtime consumes from OffsetNewest, which for a
-// group with no committed offset would skip any record produced before the consumer
-// finishes resolving its start position -- a real race the suite otherwise has to
-// paper over with a fixed sleep. Committing 0 up front makes the runtime resume from
-// the beginning deterministically, so records may be produced at any time (before or
-// after the consumer is ready) and none is skipped.
+// 0 before any consumer joins. Without it, a new group starts at the partition's end
+// as of when the runtime is assigned the partition (OffsetNewest; the runtime commits
+// that offset before it reports ready), so a record produced before then -- before
+// startService, or while the consumer is joining -- is skipped. Committing 0 up front
+// makes the runtime read from the beginning, so records may be produced at any time
+// and none is skipped.
 //
 // The first group operation against a fresh broker creates the internal
 // __consumer_offsets topic, whose partitions answer NOT_COORDINATOR /
@@ -214,8 +214,8 @@ func newHarnessUnseeded(t *testing.T) *harness {
 // only a few times with no backoff, inside that window, so the seed is retried here
 // until the coordinator is ready. Commit() reports errors only to sarama's discarded
 // logger, so the committed offset is read back to confirm the commit actually landed
-// -- otherwise a silently-failed commit would bring back the OffsetNewest race this
-// seed exists to remove.
+// -- otherwise a silently-failed commit would let the runtime start at the partition's
+// end and skip the records produced before it.
 func (h *harness) seedStartOffset() {
 	h.t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -304,9 +304,9 @@ func (h *harness) committedOffset() int64 {
 
 // assertGroupEmpty asserts the consumer group has no members and is in the Empty
 // state. Called right after a clean stop, it proves the member left the group (the
-// deferred client.Close in the consumer ran, committing final offsets) rather than
+// deferred consumerGroup.Close in consume ran, committing final offsets) rather than
 // merely going silent until its session times out. A regression that dropped
-// client.Close or the consumeDone join on shutdown would leave the member present
+// consumerGroup.Close or the consumeDone join on shutdown would leave the member present
 // here -- the broker does not expire it until the session timeout (~10s), long after
 // this check runs.
 func (h *harness) assertGroupEmpty(t *testing.T) {

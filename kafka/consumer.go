@@ -116,25 +116,41 @@ func consume(ctx context.Context, adapter KafkaAdapter, ready *atomic.Bool, deli
 		return fmt.Errorf("configuring kafka security: %w", err)
 	}
 
-	client, err := sarama.NewConsumerGroup(brokers, group, config)
+	// One client serves the consumer group and the offset reads in Setup (see
+	// commitStartOffsets). The consumer group does not close a client it was
+	// given, so it is closed here, after the group: deferred calls run last in,
+	// first out.
+	client, err := sarama.NewClient(brokers, config)
+	if err != nil {
+		return fmt.Errorf("creating kafka client: %w", err)
+	}
+	defer func() {
+		if err := client.Close(); err != nil {
+			log.Error().Err(err).Msg("error closing kafka client")
+		}
+	}()
+
+	consumerGroup, err := sarama.NewConsumerGroupFromClient(group, client)
 	if err != nil {
 		return fmt.Errorf("creating consumer group: %w", err)
 	}
 	defer func() {
-		if err := client.Close(); err != nil {
+		if err := consumerGroup.Close(); err != nil {
 			log.Error().Err(err).Msg("error closing kafka consumer group")
 		}
 	}()
 
 	handler := &consumerGroupHandler{
-		adapter:  adapter,
-		ready:    ready,
-		brokers:  strings.Join(brokers, ","),
-		delivery: deliveryCfg,
+		adapter:    adapter,
+		ready:      ready,
+		brokers:    strings.Join(brokers, ","),
+		delivery:   deliveryCfg,
+		offsets:    &saramaOffsetReader{client: client, group: group},
+		startRetry: defaultStartOffsetRetry,
 	}
 
 	for {
-		if err := client.Consume(ctx, []string{topic}, handler); err != nil {
+		if err := consumerGroup.Consume(ctx, []string{topic}, handler); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -152,9 +168,18 @@ type consumerGroupHandler struct {
 	ready    *atomic.Bool
 	brokers  string
 	delivery deliveryConfig
+	// offsets reads the group's offsets for commitStartOffsets, which Setup
+	// calls; startRetry is how often it tries each read.
+	offsets    offsetReader
+	startRetry retryPolicy
 }
 
-func (h *consumerGroupHandler) Setup(_ sarama.ConsumerGroupSession) error {
+func (h *consumerGroupHandler) Setup(session sarama.ConsumerGroupSession) error {
+	// Commit the start offsets before reporting ready. Once they are committed,
+	// a record produced after the runtime is ready is never before a new group's
+	// start offset. commitStartOffsets is best effort: when its reads fail, the
+	// runtime still reports ready and starts as before.
+	commitStartOffsets(session, h.offsets, h.startRetry)
 	h.ready.Store(true)
 	log.Info().Msg("kafka consumer ready (partitions assigned)")
 	return nil

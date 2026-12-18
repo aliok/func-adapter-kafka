@@ -63,7 +63,7 @@ type Service struct {
 	// defaultTargetWaitTimeout; overridable in tests.
 	targetWaitTimeout time.Duration
 	// consumeDone is closed when the consumer goroutine has fully returned (and
-	// therefore its deferred client.Close() has committed final offsets and left
+	// therefore its deferred consumerGroup.Close() has committed final offsets and left
 	// the consumer group). shutdown waits on it so the process does not exit
 	// mid-delivery or before a clean group close.
 	consumeDone chan struct{}
@@ -257,7 +257,7 @@ func (s *Service) shutdown(sourceErr error) error {
 	defer cancel()
 
 	// Wait for the consumer goroutine to return before exiting. Cancelling its
-	// context (above) only signals it to stop; its deferred client.Close() — which
+	// context (above) only signals it to stop; its deferred consumerGroup.Close() — which
 	// commits the final offsets and leaves the consumer group cleanly — runs as it
 	// unwinds. Without this join the process could exit first, dropping an
 	// in-flight delivery or skipping the clean group close. The wait shares the

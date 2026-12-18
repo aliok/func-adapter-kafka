@@ -96,7 +96,7 @@ func TestReady_Ready(t *testing.T) {
 
 // TestShutdown_WaitsForConsumer verifies shutdown joins the consumer goroutine:
 // it must not return until consumeDone is closed (which, in the real service,
-// happens only after the consumer's deferred client.Close() commits offsets and
+// happens only after the consumer's deferred consumerGroup.Close() commits offsets and
 // leaves the group). Without the join, shutdown would return as soon as it
 // cancelled the context and the process could exit mid-cleanup.
 func TestShutdown_WaitsForConsumer(t *testing.T) {
